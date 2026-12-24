@@ -1847,14 +1847,18 @@ describe('fromEthers: Universal Resolver v3 results', () => {
   const httpError = errors.encodeErrorResult('HttpError', [503, 'down']);
 
   let server: Awaited<ReturnType<typeof startServer>>;
-  // Reply to the batched addr+text multicall, and (if set) to a text-only call.
+  // Reply to the batched addr+text multicall, and (if set) to a text-only or
+  // addr-only call.
   let callReply: Record<string, unknown>;
   let textReply: Record<string, unknown> | undefined;
+  let addrReply: Record<string, unknown> | undefined;
   let calls: string[] = [];
   const TEXT_SELECTOR = resolver.getFunction('text')!.selector;
+  const ADDR_SELECTOR = resolver.getFunction('addr')!.selector;
 
   beforeEach(() => {
     textReply = undefined;
+    addrReply = undefined;
     calls = [];
   });
 
@@ -1874,11 +1878,12 @@ describe('fromEthers: Universal Resolver v3 results', () => {
           }
           const inner = ur.decodeFunctionData('resolve', p.params![0].data!)[1];
           const isText = inner.slice(0, 10) === TEXT_SELECTOR;
-          calls.push(isText ? 'text' : 'multicall');
+          const isAddr = inner.slice(0, 10) === ADDR_SELECTOR;
+          calls.push(isText ? 'text' : isAddr ? 'addr' : 'multicall');
           return {
             jsonrpc: '2.0',
             id: p.id,
-            ...(isText && textReply ? textReply : callReply),
+            ...((isText && textReply) || (isAddr && addrReply) || callReply),
           };
         };
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -1898,6 +1903,9 @@ describe('fromEthers: Universal Resolver v3 results', () => {
       RESOLVER,
     ]),
   });
+  const singleResult = (data: string) => ({
+    result: ur.encodeFunctionResult('resolve', [data, RESOLVER]),
+  });
   const resolve = () => {
     const provider = new JsonRpcProvider(server.url('/'), 'mainnet', {
       staticNetwork: true,
@@ -1915,14 +1923,34 @@ describe('fromEthers: Universal Resolver v3 results', () => {
     });
   });
 
-  it('throws when the text call failed with a gateway HttpError', async () => {
-    callReply = multicallResult(addrResult, httpError);
-    await expect(resolve()).rejects.toThrow(/Universal Resolver call failed/);
-  });
-
   const revert = (data: string) => ({
     error: { code: 3, message: 'execution reverted', data },
   });
+
+  it('throws when the text call failed with a gateway HttpError', async () => {
+    callReply = multicallResult(addrResult, httpError);
+    textReply = revert(httpError);
+    await expect(resolve()).rejects.toMatchObject({ data: httpError });
+    expect(calls).toEqual(['multicall', 'text']);
+  });
+
+  // ENSv2 resolves names still on ENSv1 through ENSV1Resolver, which nests the
+  // batch-gateway requests of a multicall; the external gateway rejects those.
+  it('resolves each record on its own when the gateway rejects a nested batch', async () => {
+    const nested = errors.encodeErrorResult('HttpError', [
+      500,
+      'Fetch API cannot load: x-batch-gateway:true',
+    ]);
+    callReply = multicallResult(nested, nested);
+    textReply = singleResult(textResult);
+    addrReply = singleResult(addrResult);
+    expect(await resolve()).toEqual({
+      record: 'https://example.com/a.png',
+      address: getAddress(OWNER),
+    });
+    expect([...calls].sort()).toEqual(['addr', 'multicall', 'text']);
+  });
+
   const resolverError = (inner: string) =>
     new Interface([
       'error ResolverError(bytes errorData)',
@@ -1982,7 +2010,8 @@ describe('fromEthers: Universal Resolver v3 results', () => {
     ['InvalidBatchGatewayResponse', '0x4a5c31ea' + '0'.repeat(64)],
   ])('a text call that failed with %s throws', async (_l, data) => {
     callReply = multicallResult(addrResult, data);
-    await expect(resolve()).rejects.toThrow(/Universal Resolver call failed/);
+    textReply = revert(data);
+    await expect(resolve()).rejects.toMatchObject({ data });
   });
 
   it('a top-level gateway 404 means "no record", other statuses throw', async () => {
@@ -2009,6 +2038,7 @@ describe('fromEthers: Universal Resolver v3 results', () => {
 
   it('keeps the record when only the addr call failed', async () => {
     callReply = multicallResult(httpError, textResult);
+    addrReply = revert(httpError);
     expect(await resolve()).toEqual({
       record: 'https://example.com/a.png',
       address: null,
