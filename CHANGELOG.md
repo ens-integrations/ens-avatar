@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **ethers adapter: offchain (CCIP-read) names resolve through the ENSv2 Universal Resolver again.** Names still on ENSv1 now go through `ENSV1Resolver`, which nests the batch-gateway requests of a multicall, so `getAvatar` threw `Universal Resolver call failed (0x01800152)`. A record whose gateway request fails inside the batch is now resolved on its own; if that fails too, it throws as before.
+
 ## 2.0.0-alpha.4 (2026-10-05)
 
 SVG sanitizer: no external loads anywhere, real-world editor output kept intact, and a document-level export.

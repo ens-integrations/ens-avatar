@@ -80,7 +80,11 @@ function isNoResult(error: unknown): boolean {
  * - 'ok': the call succeeded (`data` is its result)
  * - 'none': no result (a "no result" UR error, or a gateway 404/410)
  * - 'failed': a CCIP gateway failed (other HttpError statuses,
- *   InvalidBatchGatewayResponse)
+ *   InvalidBatchGatewayResponse). Not necessarily an outage: on ENSv2, names
+ *   still on ENSv1 resolve through ENSV1Resolver, which batches its own
+ *   lookups. Offchain records in a multicall then become a batch inside a
+ *   batch, which the external batch gateway can't serve (and ethers has no
+ *   local one). Resolving the call on its own avoids the nesting.
  * - 'ambiguous': anything else, e.g. Error(string). Inside the multicall a
  *   resolver's own revert and a batch-gateway network failure (timeout,
  *   unreachable, garbage body) look the same; resolving the call on its own
@@ -103,12 +107,6 @@ function classifyCallResult(data: string): CallResult {
   }
   return { kind: 'ambiguous', data };
 }
-
-const callFailed = (data: string) =>
-  Object.assign(
-    new Error(`Universal Resolver call failed (${selectorOf(data)})`),
-    { data }
-  );
 
 /** Adapt an ethers v6 Provider to ens-avatar's ChainClient. */
 export function fromEthers(
@@ -214,28 +212,28 @@ export function fromEthers(
         }
         if (results) {
           const [encodedAddr, encodedText] = results;
-          // A failed addr call only costs the ownership check.
           const addr = classifyCallResult(encodedAddr);
-          const address = addr.kind === 'ok' ? decodeAddr(addr.data) : null;
           const text = classifyCallResult(encodedText);
-          switch (text.kind) {
-            case 'ok':
-              return { record: decodeText(text.data), address };
-            case 'none':
-              return { record: null, address };
-            case 'failed':
-              throw callFailed(text.data);
-            case 'ambiguous': {
-              // Resolve the text record on its own: resolve() returns null for
-              // ResolverError (the resolver reverted) and throws for a gateway
-              // failure.
-              const retried = await resolve(textCalldata);
-              return {
-                record: retried ? decodeText(retried.response) : null,
-                address,
-              };
-            }
-          }
+
+          const getAddr = async (): Promise<string | null> => {
+            if (addr.kind === 'ok') return decodeAddr(addr.data);
+            if (addr.kind !== 'failed') return null;
+            // A failed addr call only costs the ownership check.
+            const retried = await resolve(addrCalldata).catch(() => null);
+            return retried && decodeAddr(retried.response);
+          };
+          const getText = async (): Promise<string | null> => {
+            if (text.kind === 'ok') return decodeText(text.data);
+            if (text.kind === 'none') return null;
+            // Resolve the text record on its own: resolve() returns null for
+            // ResolverError (the resolver reverted) and throws for a gateway
+            // failure.
+            const retried = await resolve(textCalldata);
+            return retried && decodeText(retried.response);
+          };
+
+          const [record, address] = await Promise.all([getText(), getAddr()]);
+          return { record, address };
         }
       }
 
